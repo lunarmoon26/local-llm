@@ -33,6 +33,42 @@ Use `http://127.0.0.1:8080/v1` in OpenAI-compatible clients. Select the model
 matching `status.sh`; the endpoint does not route requests between models.
 Context capacity is not proof of full-window input quality or memory usage.
 
+## Engine benchmarks
+
+[Basalt v0.11.0](https://github.com/jesdga95/basalt/tree/14a54d72362ff3c92d15acc19fd3054cf20bc3b6)
+was tested against Strata (`fb58e0d`) and Maya v1.1.55 using the same local
+quantized weights. Tests ran one engine at a time on two RTX PRO 6000 Blackwell
+GPUs with a 300 W power limit per card. Each row averages two single-stream
+requests with the same fresh prompt per model, temperature 0, and 256 generated
+tokens. MTP is multi-token prediction.
+
+| Model | Engine | Drafting | Input tokens | First token | Decode | Full reply |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3.8-Flash-Next UD-IQ4_XS | Strata | Off | 50,043 | 5.25 s | 132.5 tok/s | 7.18 s |
+| Qwen3.8-Flash-Next UD-IQ4_XS | Basalt | Off | 50,043 | **3.57 s** | **180.2 tok/s** | **4.99 s** |
+| Qwen3.8-Flash-Next UD-IQ4_XS | Strata | MTP | 50,043 | 5.93 s | 193.2 tok/s | 7.25 s |
+| Qwen3.8-Flash-Next UD-IQ4_XS | Basalt | MTP | 50,043 | **3.99 s** | **308.8 tok/s** | **4.81 s** |
+| GLM-5.3-Flash Maya-L IQ3_S | Maya | MTP | 41,822 | **24.01 s** | **124.9 tok/s** | **26.05 s** |
+| GLM-5.3-Flash Maya-L IQ3_S | Basalt | Off | 41,821 | 25.14 s | 54.5 tok/s | 29.82 s |
+| GLM-5.3-Flash Maya-L IQ3_S | Basalt | MTP | 41,821 | 60.56 s | 67.3 tok/s | 64.35 s |
+
+**Qwen:** Basalt finished sooner with and without drafting. The repack verified
+all 1,224 source tensors. Both engines used int8 KV and YaRN ×2. The MTP runs
+used the same drafter weights with verification widths of four on Strata and
+eight on Basalt. Each engine passed one structured tool call and retrieved three
+markers from a 272,491-token uncached prompt.
+
+**GLM:** Maya finished sooner on both fresh prompts and the cached follow-up.
+Basalt with drafting off streamed its first token sooner on the short prompt and
+cached follow-up. The repack verified all 1,412 source tensors. Maya used FP16 KV
+and a layer split; Basalt used FP32 caches and split experts across the two GPUs.
+Basalt staged peer transfers through host memory in both model tests, and its
+GLM drafter stored experts in system RAM.
+
+**DeepSeek:** Basalt v0.11.0 has no [supported EXL3 pack path for DeepSeek](https://github.com/jesdga95/basalt/issues/2697#issuecomment-7778985426),
+so the installed 1017 EXL3 weights have no matched comparison. These tests cover
+the measured prompts and profiles; full 524,288-token inputs remain unqualified.
+
 ## OpenCode
 
 Use one provider ID, `local-llm`, for all three models. Merge the
