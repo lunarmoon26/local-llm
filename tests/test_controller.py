@@ -12,6 +12,7 @@ import tempfile
 import types
 import unittest
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 
 from deployment import local_llm as m
 
@@ -58,6 +59,7 @@ class ControllerTests(unittest.TestCase):
     def test_selector_refuses_paths_and_accepts_both_forms(self):
         self.assertEqual(m.selector(["maya", "test-model"]), "maya/test-model")
         self.assertEqual(m.selector(["maya/test-model"]), "maya/test-model")
+        self.assertEqual(m.selector(["basalt", "test-model"]), "basalt/test-model")
         for args in (["../maya/test-model"], ["maya/../x"], ["unknown/model"], []):
             with self.assertRaises(ValueError):
                 m.selector(args)
@@ -290,6 +292,35 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(len(m.native_processes(state)), 1)
         m.stop(10, force=True)
         self.assertFalse(m.sleep_inhibitor(state)["held"])
+
+    def test_basalt_auth_and_native_group_use_common_lifecycle(self):
+        self.r.update(id="basalt/test-model", kind="basalt-qwen")
+        self.cfg["basalt"] = {"alias": "test-model", "model": str(self.root / "test.basalt"),
+                              "gpu": "0,1", "max-context": 524288}
+        key = "fixture-only-key"
+        (self.r["project"] / ".env").write_text(f"LOCAL_LLM_API_KEY={key}\n")
+        with patch.object(m, "validate", return_value=(self.cfg, sys.executable, m.recipe_env(self.r))):
+            m.start(self.r["id"], 10)
+        state = m.status()
+        self.assertEqual(state["status"], "ready")
+        config = Path(state["config"])
+        self.assertEqual(config.stat().st_mode & 0o777, 0o400)
+        self.assertNotIn(key, config.read_text())
+        self.assertNotIn(key.encode(), Path(f"/proc/{state['pid']}/cmdline").read_bytes())
+        with self.assertRaises(HTTPError) as unauthorized:
+            m.request("/v1/models")
+        self.assertEqual(unauthorized.exception.code, 401)
+        m.smoke()
+        engine, = state["native_processes"]
+        self.assertEqual(os.getpgid(engine["pid"]), engine["pid"])
+        parent = m._CHILDREN[state["pid"]]
+        parent.terminate()
+        parent.wait(timeout=5)
+        self.assertTrue(m.sleep_inhibitor(state)["held"])
+        self.assertEqual(m.status()["status"], "orphaned")
+        m.stop(10)
+        self.assertFalse(m.sleep_inhibitor(state)["held"])
+        self.assertEqual(m.native_processes(state), [])
 
     def test_guard_failure_prevents_engine_launch(self):
         with patch.object(m, "SLEEP_HELPER", self.root / "missing-helper.py"):

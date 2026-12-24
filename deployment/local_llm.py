@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,11 +20,17 @@ import urllib.error
 import urllib.request
 import uuid
 
+if __package__:
+    from . import maya_assets
+else:
+    import maya_assets
+
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "state"
 OWNER = "local-llm/1"
 HOST, PORT = "127.0.0.1", 8080
-KINDS = {"maya-glm", "maya-deepseek", "strata-qwen"}
+KINDS = {"maya-glm", "maya-deepseek", "strata-qwen", "basalt-qwen"}
+ENGINES = {kind.split("-", 1)[0] for kind in KINDS}
 _CHILDREN = {}  # Retain/reap children when lifecycle functions run in one Python process (tests/embedding).
 SLEEP_HELPER = Path(__file__).with_name("sleep_inhibitor.py")
 
@@ -67,7 +74,8 @@ def control_lock():
 
 def selector(parts) -> str:
     name = "/".join(parts)
-    if not re.fullmatch(r"(?:maya|strata)/[a-z0-9][a-z0-9.-]*", name):
+    engine, _, model = name.partition("/")
+    if engine not in ENGINES or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", model):
         raise ValueError("Specify <engine>/<model>, e.g. maya/glm-5.3-flash")
     return name
 
@@ -103,11 +111,11 @@ def recipe_env(r: dict) -> dict:
     return env
 
 
-def validate(r: dict) -> tuple[dict, str, dict]:
-    p = r["project"] / r["config"]
-    if p.is_symlink():
-        raise ValueError("Refusing a symlinked installed configuration")
-    cfg = read_json(p)
+def env_api_key(env):
+    return env.get("LOCAL_LLM_API_KEY") or env.get("STRATA_API_KEY") or ""
+
+
+def validate_checkout(r, cfg):
     if cfg["model_name"] != r["api_model"] or cfg.get("host", HOST) != HOST:
         raise ValueError("Installed model identity/listener does not match recipe")
     source = Path(cfg["cwd"]).resolve(strict=True)
@@ -119,6 +127,40 @@ def validate(r: dict) -> tuple[dict, str, dict]:
         "serve", "tools/maya_names.py", "tools/maya_quants.py", "tools/strata_tokenizer.py"], text=True)
     if dirty:
         raise ValueError("Serving sources have changes; review before loading a model")
+
+
+def validate_basalt(r, settings):
+    if set(settings) != {"version", "models"} or maya_assets.profile_digest(settings) != r["config_sha256"]:
+        raise ValueError("Basalt profile changed; review settings before updating its recipe fingerprint")
+    model, = settings["models"]
+    if model["alias"] != r["api_model"]:
+        raise ValueError("Basalt model alias does not match recipe")
+    source = (r["project"] / "Basalt").resolve()
+    exe = source / "bin/basalt"
+    if not (source / "serve/server.py").is_file() or not exe.is_file():
+        raise ValueError("Pinned Basalt release is missing from the recipe's Basalt directory")
+    if maya_assets.digest(exe) != r["engine_sha256"]:
+        raise ValueError("Basalt executable does not match the pinned release")
+    pack = Path(model["model"])
+    if not pack.is_absolute() or not pack.is_file() or pack.stat().st_size != r["pack_size"]:
+        raise ValueError("Verified Basalt pack is missing or has a different size")
+    with pack.open("rb") as stream:
+        header = hashlib.sha256(stream.read(2 * 1024 * 1024)).hexdigest()
+    if header != r["pack_header_sha256"]:
+        raise ValueError("Basalt pack header does not match the verified model")
+    return {"model_name": model["alias"], "gpu": [int(card) for card in model["gpu"].split(",")],
+            "cwd": str(source), "exe": str(exe), "basalt": {**model, "model": str(pack.resolve())}}
+
+
+def validate(r: dict) -> tuple[dict, str, dict]:
+    p = r["project"] / r["config"]
+    if p.is_symlink():
+        raise ValueError("Refusing a symlinked installed configuration")
+    cfg = read_json(p)
+    if r["kind"] == "basalt-qwen":
+        cfg = validate_basalt(r, cfg)
+    else:
+        validate_checkout(r, cfg)
     exe = Path(cfg["exe"])
     if not exe.is_absolute() or not exe.is_file() or not os.access(exe, os.X_OK):
         raise ValueError("Configured engine is missing or not executable")
@@ -127,12 +169,8 @@ def validate(r: dict) -> tuple[dict, str, dict]:
     if not Path(python).is_file() or not os.access(python, os.X_OK):
         raise ValueError("Recipe Python environment is missing")
     if r["kind"].startswith("maya-"):
-        try:
-            from . import maya_assets
-        except ImportError:  # Executed by the shell entrypoint rather than imported as a package.
-            import maya_assets
         maya_assets.validate(r, cfg)
-    else:
+    elif r["kind"] == "strata-qwen":
         args = cfg["args"]
         for key in ("--pack", "--native", "--mtp", "--expert-profile"):
             value = flag(args, key)
@@ -164,9 +202,13 @@ def gpu_devices(cfg):
     return [indices[i] for i in selected]
 
 
+def context_limit(cfg):
+    return cfg["basalt"]["max-context"] if "basalt" in cfg else int(flag(cfg["args"], "--max-context"))
+
+
 def render(r, cfg, env, run: str):
     cfg = json.loads(json.dumps(cfg))
-    key = os.environ.get("LOCAL_LLM_API_KEY") or env.get("STRATA_API_KEY") or cfg.pop("api_key", "")
+    key = env_api_key(env) or cfg.pop("api_key", "")
     env = {k: v for k, v in env.items() if not k.startswith(("MAYA_", "STRATA_", "DS41_"))}
     cfg.pop("api_key", None)
     if key:
@@ -183,6 +225,22 @@ def render(r, cfg, env, run: str):
                 env[prefix + suffix] = "0"
         env["DS4_YOCO"] = "1"
     return cfg, env
+
+
+def server_command(r, cfg, python, config):
+    if "basalt" in cfg:
+        model = cfg["basalt"]
+        write_json(config.with_name("native.json"), {"exe": cfg["exe"], "cwd": cfg["cwd"],
+                                                     "args": ["--model", model["model"]]})
+        write_json(config, {"version": 2, "models": [model], "server": {"host": HOST, "port": PORT}})
+        config.chmod(0o400)  # Basalt's web config editor must not change a managed run.
+        return [python, "-u", "-m", "serve.server", "--engine-bin", cfg["exe"], "--config", str(config)]
+    write_json(config, cfg)
+    maya = r["kind"].startswith("maya-")
+    command = ([python, "-u", "-m", "serve.server"] if maya else
+               [python, "-u", str(Path(cfg["cwd"]).resolve() / "serve/server.py")])
+    return [*command, "--engine", "maya" if maya else "strata",
+            "--config", str(config), "--host", HOST, "--port", str(PORT)]
 
 
 def gpu_guard(r, cfg):
@@ -234,7 +292,9 @@ def native_processes(state):
     """Identify engines in the recorded private session, including reparented ones."""
     if not state or not state.get("config"):
         return []
-    cfg = read_json(state["config"])
+    config = Path(state["config"])
+    basalt = config.name == "basalt.json"
+    cfg = read_json(config.with_name("native.json") if basalt else config)
     exe, cwd = Path(cfg["exe"]).resolve(), Path(cfg["cwd"]).resolve()
     expected = [str(a) for a in cfg["args"]]
     found = []
@@ -243,7 +303,9 @@ def native_processes(state):
             continue
         pid = int(entry.name)
         try:
-            if pid == state["pid"] or os.getsid(pid) != state["pid"] or os.getpgid(pid) != state["pid"]:
+            # Basalt gives each native child its own group within the private server session.
+            group = pid if basalt else state["pid"]
+            if pid == state["pid"] or os.getsid(pid) != state["pid"] or os.getpgid(pid) != group:
                 continue
             ticks = start_ticks(pid)
             if ticks is None or int(ticks) < int(state["start_ticks"]) or entry.stat().st_uid != os.geteuid():
@@ -364,7 +426,7 @@ def start(name, timeout=600):
             raise ValueError("Native engine children are still running; run bash stop.sh before starting another service")
         lock = lock_file("service.lock")
         recipe_locks = []
-        child, registered, inhibitor_fd = None, False, None
+        child, registered, inhibitor_fd, key_fd = None, False, None, None
         try:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -390,16 +452,25 @@ def start(name, timeout=600):
             run = time.strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
             cfg, env = render(r, cfg, original_env, run)
             gpu_guard(r, cfg)
-            config = STATE / "runs" / run / "server.json"
-            write_json(config, cfg)
+            basalt = "basalt" in cfg
+            config = STATE / "runs" / run / ("basalt.json" if basalt else "server.json")
             log = ROOT / "logs" / name / f"{run}.server.log"
             log.parent.mkdir(parents=True, exist_ok=True)
             Path(cfg["log"]).parent.mkdir(parents=True, exist_ok=True)
             source = Path(cfg["cwd"]).resolve()
-            command = ([python, "-u", "-m", "serve.server"] if r["kind"].startswith("maya-") else
-                       [python, "-u", str(source / "serve/server.py")])
-            command += ["--engine", "maya" if r["kind"].startswith("maya-") else "strata",
-                        "--config", str(config), "--host", HOST, "--port", str(PORT)]
+            command = server_command(r, cfg, python, config)
+            key = env.get("STRATA_API_KEY", "")
+            extra_fds = ()
+            if basalt and key:
+                if not key.strip() or "\n" in key or "\r" in key:
+                    raise ValueError("Basalt requires a nonempty, single-line API key")
+                # Basalt reads a key file; pass it in memory without logging or storing the secret.
+                key_fd = os.memfd_create("local-llm-key")
+                with open(key_fd, "w", encoding="utf-8", closefd=False) as stream:
+                    stream.write(key + "\n")
+                os.lseek(key_fd, 0, os.SEEK_SET)
+                command += ["--api-key-file", f"/proc/self/fd/{key_fd}"]
+                extra_fds = (key_fd,)
             inhibitor_fd = acquire_sleep_inhibitor(name)
             lock_fds = (lock.fileno(), *(s.fileno() for s in recipe_locks))
             launch = [python, "-u", str(SLEEP_HELPER), "run", "--fd", str(inhibitor_fd)]
@@ -407,19 +478,18 @@ def start(name, timeout=600):
                 launch += ["--lock-fd", str(fd)]
             with log.open("xb") as output:
                 child = subprocess.Popen([*launch, "--", *command], cwd=source, env=env, stdin=subprocess.DEVNULL,
-                                         stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
-                                         pass_fds=(*lock_fds, inhibitor_fd))
+                                          stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+                                          pass_fds=(*lock_fds, inhibitor_fd, *extra_fds))
                 _CHILDREN[child.pid] = child
             ticks = start_ticks(child.pid)
             if ticks is None:
                 raise ValueError(f"Server exited during startup; see {log}")
             state = {"owner": OWNER, "run": run, "recipe": name, "pid": child.pid, "start_ticks": ticks,
                      "config": str(config), "log": str(log), "model": cfg["model_name"],
-                     "context": int(flag(cfg["args"], "--max-context")), "status": "starting",
+                     "context": context_limit(cfg), "status": "starting",
                      "host": HOST, "port": PORT, "started_at": time.time()}
             write_json(STATE / "service.json", state)
             registered = True
-            key = env.get("STRATA_API_KEY", "")
         except BaseException:
             if child is not None and not registered:
                 if child.poll() is None:
@@ -430,6 +500,8 @@ def start(name, timeout=600):
         finally:
             if inhibitor_fd is not None:
                 os.close(inhibitor_fd)
+            if key_fd is not None:
+                os.close(key_fd)
             # No LOCK_UN: the inherited open-file description keeps this locked in the server.
             lock.close()
             for stream in recipe_locks:
@@ -536,7 +608,7 @@ def status():
     else:
         try:
             r = recipe(state["recipe"])
-            key = os.environ.get("LOCAL_LLM_API_KEY") or recipe_env(r).get("STRATA_API_KEY", "")
+            key = os.environ.get("LOCAL_LLM_API_KEY") or env_api_key(recipe_env(r))
             health_check(state, key)
             if out["status"] != "stopping":
                 out["status"] = "ready" if out["sleep_inhibitor"]["held"] else "unprotected"
@@ -552,7 +624,7 @@ def smoke(name=None):
     if not owned_live(state) or (name and name != state["recipe"]):
         raise ValueError("Requested recipe is not the managed live service")
     r = recipe(state["recipe"])
-    key = os.environ.get("LOCAL_LLM_API_KEY") or recipe_env(r).get("STRATA_API_KEY", "")
+    key = os.environ.get("LOCAL_LLM_API_KEY") or env_api_key(recipe_env(r))
     health_check(state, key)
     result = request("/v1/chat/completions", key, {
         "model": state["model"], "messages": [{"role": "user", "content": "What is 17 * 19? Reply with only the integer."}],
@@ -581,12 +653,12 @@ def main():
     if args.action in ("list", "stop", "status") and name:
         parser.error("this action does not take a recipe")
     if args.action == "list":
-        for path in sorted([*ROOT.glob("maya/*/recipe.json"), *ROOT.glob("strata/*/recipe.json")]):
+        for path in sorted(p for engine in ENGINES for p in ROOT.glob(f"{engine}/*/recipe.json")):
             r = recipe(str(path.parent.relative_to(ROOT)))
             print(f"{r['id']}\t{r['api_model']}")
     elif args.action == "check":
         cfg, _, _ = validate(recipe(name))
-        print(f"Checked {name}: {cfg['model_name']}, context {flag(cfg['args'], '--max-context')}; no inference/download.")
+        print(f"Checked {name}: {cfg['model_name']}, context {context_limit(cfg)}; no inference/download.")
     elif args.action == "start":
         start(name, args.timeout or 600)
     elif args.action == "stop":

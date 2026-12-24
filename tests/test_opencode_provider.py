@@ -11,7 +11,7 @@ class ProviderTests(unittest.TestCase):
         self.provider = json.loads((ROOT / "deployment/opencode-provider.json").read_text())
 
     def test_all_recipe_models_share_one_local_endpoint(self):
-        recipes = [*ROOT.glob("maya/*/recipe.json"), *ROOT.glob("strata/*/recipe.json")]
+        recipes = ROOT.glob("*/*/recipe.json")
         expected = {json.loads(p.read_text())["api_model"] for p in recipes}
         self.assertEqual(set(self.provider["models"]), expected)
         self.assertEqual(self.provider["package"], "@opencode/ai/providers/openai-compatible")

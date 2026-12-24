@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "/mnt/deepseek-nvme1/strata-data/packs/basalt-qwen-benchmark-20261224/Qwen3.8-FN-UD-IQ4_XS.basalt",
+      "alias": "qwen3.8-flash-next-unsloth-ud-iq4_xs",
+      "gpu": "0,1",
+      "gpu-mode": "split",
+      "kv": "int8",
+      "max-context": 524288,
+      "rope-scaling": "yarn",
+      "rope-scale": 2,
+      "resident-budget-gib": 12,
+      "spec": 8,
+      "suffix-draft": 0,
+      "vision": "off"
+    }
+  ]
+}
