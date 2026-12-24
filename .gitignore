@@ -7,11 +7,13 @@ logs/
 **/.git
 Project-Maya/
 Strata/
+/basalt/qwen3.8-flash-next/Basalt
 Maya-data/
 Strata-data/
 __pycache__/
 *.pyc
 *.gguf
+*.basalt
 *.safetensors
 *.bin
 /maya/deepseek-v4.1-flash/docs/images/

@@ -1,0 +1,15 @@
+{
+  "schema": "local-llm.recipe/1",
+  "id": "basalt/qwen3.8-flash-next",
+  "kind": "basalt-qwen",
+  "api_model": "qwen3.8-flash-next-unsloth-ud-iq4_xs",
+  "config": "basalt.json",
+  "python": "Basalt/.venv/bin/python",
+  "locks": ["logs/assets.lock"],
+  "source_revision": "14a54d72362ff3c92d15acc19fd3054cf20bc3b6",
+  "engine_sha256": "a800521d84f2d1353120210d5892ebb39d31cfc3e5059e9d5976f3b122c44eb7",
+  "config_sha256": "be6f7d017e07ba01d27c28810b0ff9c8f4310cd56817c43ef728201f6d497b6c",
+  "pack_size": 96737279379,
+  "pack_header_sha256": "595b4a6dc7d4e33a457e37e3fec5acf754a5c90ab89f3858301b0ff8f21bfbdc",
+  "min_free_mib": 45000
+}

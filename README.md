@@ -18,7 +18,7 @@ it is not a fresh-machine bootstrapper.
 ./stop.sh
 
 # Start another model after stopping:
-./start.sh maya/deepseek-v4.1-flash
+./start.sh basalt/qwen3.8-flash-next
 ```
 
 ## Recipes
@@ -28,6 +28,7 @@ it is not a fresh-machine bootstrapper.
 | [maya/glm-5.3-flash](maya/glm-5.3-flash/) | `glm-5.3-flash` | 524288 |
 | [maya/deepseek-v4.1-flash](maya/deepseek-v4.1-flash/) | `deepseek-v4.1-flash-1017` | 524288 |
 | [strata/qwen3.8-flash-next](strata/qwen3.8-flash-next/) | `qwen3.8-flash-next-unsloth-ud-iq4_xs` | 524288 |
+| [basalt/qwen3.8-flash-next](basalt/qwen3.8-flash-next/) | `qwen3.8-flash-next-unsloth-ud-iq4_xs` | 524288 |
 
 Use `http://127.0.0.1:8080/v1` in OpenAI-compatible clients. Select the model
 matching `status.sh`; the endpoint does not route requests between models.
@@ -78,6 +79,8 @@ in your global OpenCode config. With GLM running, select
 The root default uses `"model": "local-llm/glm-5.3-flash"` (no variant suffix).
 
 DeepSeek and Qwen use the same `local-llm/` prefix and their API model IDs above.
+Both Qwen recipes use the same API model ID, so switching its engine does not
+require a client config change.
 Selecting a client model does not switch the server: stop/start the matching
 recipe first. OpenCode reloads config changes automatically; `/reload` forces a
 refresh. Keep authentication values in private environment/file references.
@@ -95,7 +98,7 @@ Setup uses local weights, `--no-start`, text-only mode and no calibration or mod
 download request. It may install Python dependencies, compile and generate packs
 and configs. Review its output before changing the serving config selected by
 `recipe.json`; installer defaults need not match the selected profile.
-Qwen preparation is documented in its recipe.
+The Qwen recipe pages document the local prerequisites for Strata and Basalt.
 
 ## Layout
 
@@ -103,6 +106,7 @@ Qwen preparation is documented in its recipe.
 deployment/          shared lifecycle, preparation adapter and read-only asset checks
 maya/<model>/        Maya recipes
 strata/<model>/      Strata recipes
+basalt/<model>/      Basalt recipes
 tests/               CPU-only tests
 state/               private process receipts and per-run configurations
 logs/                private run logs
